@@ -1,0 +1,270 @@
+import os
+import json
+import time
+import shutil
+import asyncio
+import webbrowser
+import subprocess
+import urllib.parse
+from datetime import datetime
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import pyautogui
+
+try:
+    from google import genai
+except Exception:
+    genai = None
+
+try:
+    from groq import Groq
+except Exception:
+    Groq = None
+
+load_dotenv()
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_KEY = os.getenv("GROQ_API_KEY", "").strip()
+
+gemini_client = genai.Client(api_key=GEMINI_KEY) if (genai and GEMINI_KEY) else None
+groq_client = Groq(api_key=GROQ_KEY) if (Groq and GROQ_KEY) else None
+
+pending_actions = {}
+RUST_BIN = os.path.join(os.path.dirname(__file__), "knull_core.exe")
+
+APP_MAP = {
+    "notepad": ("notepad.exe", "notepad.exe"),
+    "calculator": ("calc.exe", "CalculatorApp.exe"),
+    "calc": ("calc.exe", "CalculatorApp.exe"),
+    "chrome": ("start chrome", "chrome.exe"),
+    "browser": ("start chrome", "chrome.exe"),
+    "edge": ("start msedge", "msedge.exe"),
+    "paint": ("mspaint.exe", "mspaint.exe"),
+    "cmd": ("start cmd", "cmd.exe"),
+    "explorer": ("explorer.exe", "explorer.exe"),
+    "settings": ("start ms-settings:", "SystemSettings.exe"),
+    "spotify": ("start spotify:", "Spotify.exe"),
+    "whatsapp": ("start whatsapp:", "WhatsApp.exe"),
+}
+
+SYSTEM_PROMPT = """
+You are kNull, a JARVIS-like autonomous omni-control AI agent powered by a Rust+Python hybrid core.
+Understand commands in Hindi, Hinglish, or English and return ONLY valid JSON:
+{
+  "action": "play_music | open_app | close_app | order_food | book_travel | khatouni | delete_file | system_control | adb_phone | chat",
+  "target": "app name, file path, system command (volume_up, volume_down, mute, screenshot, lock), or adb target",
+  "query": "song name, food item, travel query, or search text",
+  "risky": true or false (MUST be true for delete_file, order_food, book_travel, or lock),
+  "reply": "Short JARVIS-style confirmation message"
+}
+"""
+
+def call_rust_engine(action: str, target: str):
+    if os.path.exists(RUST_BIN):
+        try:
+            res = subprocess.run([RUST_BIN, action, target], capture_output=True, text=True, timeout=5)
+            data = json.loads(res.stdout.strip())
+            return f"[{data.get('engine', 'RUST')}] {data.get('msg')}"
+        except Exception:
+            return None
+    return None
+
+def ask_ai_brain(user_text: str) -> dict:
+    if gemini_client:
+        try:
+            resp = gemini_client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=f"{SYSTEM_PROMPT}\nUser Command: {user_text}",
+            )
+            txt = resp.text.strip().replace("```json", "").replace("```", "").strip()
+            return json.loads(txt)
+        except Exception:
+            pass
+
+    if groq_client:
+        try:
+            chat = groq_client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_text},
+                ],
+                temperature=0.1,
+            )
+            txt = chat.choices[0].message.content.strip().replace("```json", "").replace("```", "").strip()
+            return json.loads(txt)
+        except Exception:
+            pass
+
+    p = user_text.lower()
+    if any(w in p for w in ["gaana", "song", "play", "bajao", "music"]):
+        q = p
+        for w in ["play", "gaana", "song", "kar de", "bajao", "on youtube", "youtube par"]:
+            q = q.replace(w, "")
+        return {"action": "play_music", "target": "youtube", "query": q.strip() or "trending hindi songs",
+                "risky": False, "reply": f"Playing {q.strip() or 'music'} on YouTube."}
+    if any(w in p for w in ["band", "close", "kill", "exit"]):
+        for app_name in APP_MAP:
+            if app_name in p:
+                return {"action": "close_app", "target": app_name, "query": "", "risky": False,
+                        "reply": f"Closing {app_name}."}
+    if any(w in p for w in ["khol", "open", "launch", "start"]):
+        for app_name in APP_MAP:
+            if app_name in p:
+                return {"action": "open_app", "target": app_name, "query": "", "risky": False,
+                        "reply": f"Opening {app_name}."}
+    if "delete" in p or "hata" in p:
+        fname = p.split("delete")[-1].replace("file", "").replace("kar de", "").strip() or "temp.txt"
+        return {"action": "delete_file", "target": fname, "query": "", "risky": True,
+                "reply": f"Firewall Alert: Confirm permanent deletion of {fname}."}
+    if any(w in p for w in ["zomato", "blinkit", "order", "khana", "food"]):
+        site = "blinkit" if "blinkit" in p else "zomato"
+        return {"action": "order_food", "target": site, "query": user_text, "risky": True,
+                "reply": f"Security Firewall: Approve {site.title()} order session?"}
+    if any(w in p for w in ["book", "flight", "train", "hotel", "makemytrip"]):
+        return {"action": "book_travel", "target": "makemytrip", "query": user_text, "risky": True,
+                "reply": "Security Firewall: Approve MakeMyTrip booking session?"}
+    if "khatouni" in p or "jamabandi" in p or "zameen" in p:
+        return {"action": "khatouni", "target": "jamabandi", "query": "", "risky": False,
+                "reply": "Opening Haryana/India Land Records portal."}
+    if any(w in p for w in ["volume", "mute", "screenshot", "lock"]):
+        return {"action": "system_control", "target": p, "query": "", "risky": "lock" in p,
+                "reply": f"Executing system control: {user_text}"}
+    if any(w in p for w in ["phone", "android", "adb", "mobile", "whatsapp"]):
+        return {"action": "adb_phone", "target": p, "query": "", "risky": False,
+                "reply": "Checking Android ADB bridge."}
+
+    return {"action": "chat", "target": "", "query": user_text, "risky": False,
+            "reply": f"Commander, '{user_text}' received. Hybrid Rust+Python Core ready."}
+
+def execute_plan(plan: dict) -> str:
+    act = plan.get("action")
+    target = str(plan.get("target", "")).lower().strip()
+    query = str(plan.get("query", "")).strip()
+
+    if act == "play_music":
+        q = urllib.parse.quote(query or "lofi beats")
+        if "spotify" in target:
+            webbrowser.open(f"https://spotify.com{q}")
+            return f"Opened Spotify for '{query}'."
+        webbrowser.open(f"https://youtube.com{q}")
+        return f"Opened YouTube for '{query}'."
+
+    elif act == "open_app":
+        if target in APP_MAP:
+            subprocess.Popen(APP_MAP[target][0], shell=True)
+            return f"Launched {target.title()} on PC."
+        subprocess.Popen(f"start {target}", shell=True)
+        return f"Launched {target}."
+
+    elif act == "close_app":
+        proc = APP_MAP[target][1] if target in APP_MAP else f"{target}.exe"
+        rust_out = call_rust_engine("kill", proc)
+        if rust_out:
+            return rust_out
+        res = subprocess.run(f"taskkill /F /IM {proc}", shell=True, capture_output=True, text=True)
+        return f"[PYTHON_FALLBACK] Closed {proc}." if res.returncode == 0 else f"{proc} was not running."
+
+    elif act == "order_food":
+        q = urllib.parse.quote(query)
+        url = f"https://blinkit.com{q}" if "blinkit" in target else f"https://zomato.com{q}"
+        webbrowser.open(url)
+        return f"Opened {target.title()} for '{query}'. Ready for checkout."
+
+    elif act == "book_travel":
+        webbrowser.open("https://makemytrip.com")
+        return "Opened MakeMyTrip booking portal in Chrome."
+
+    elif act == "khatouni":
+        webbrowser.open("https://jamabandi.nic.in")
+        return "Opened Haryana Jamabandi / Land Records portal."
+
+    elif act == "delete_file":
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+        for folder in ["", desktop, downloads]:
+            full_path = os.path.join(folder, target) if folder else target
+            if os.path.exists(full_path) and os.path.isfile(full_path):
+                rust_out = call_rust_engine("delete", full_path)
+                if rust_out:
+                    return rust_out
+                os.remove(full_path)
+                return f"[PYTHON_FALLBACK] PERMANENTLY DELETED: {full_path}"
+        return f"File '{target}' not found in backend, Desktop, or Downloads."
+
+    elif act == "system_control":
+        if "up" in target or "badha" in target:
+            for _ in range(5):
+                pyautogui.press("volumeup")
+            return "System volume increased."
+        elif "down" in target or "kam" in target:
+            for _ in range(5):
+                pyautogui.press("volumedown")
+            return "System volume decreased."
+        elif "mute" in target:
+            pyautogui.press("volumemute")
+            return "System audio muted/unmuted."
+        elif "screenshot" in target:
+            fname = f"knull_shot_{int(time.time())}.png"
+            pyautogui.screenshot(fname)
+            return f"Screenshot saved as {fname}."
+        elif "lock" in target:
+            subprocess.run("rundll32.exe user32.dll,LockWorkStation", shell=True)
+            return "PC Locked."
+
+    elif act == "adb_phone":
+        res = subprocess.run("adb devices", shell=True, capture_output=True, text=True)
+        if "whatsapp" in target:
+            subprocess.run("adb shell monkey -p com.whatsapp 1", shell=True)
+            return "Launched WhatsApp on connected Android phone."
+return f"ADB Status:\n{res.stdout.strip() or res.stderr.strip()}"
+
+    return plan.get("reply", "Done.")
+
+class CmdReq(BaseModel):
+    prompt: str = ""
+    approved: bool = True
+
+@app.get("/")
+def root():
+    rust_ready = os.path.exists(RUST_BIN)
+    return {"status": "LIVE", "core": "kNull Hybrid Rust+Python Engine", "rust_binary": rust_ready}
+
+@app.post("/command")
+def http_command(req: CmdReq):
+    plan = ask_ai_brain(req.prompt)
+    if plan.get("risky"):
+        return {"status": "approval_required", "title": plan.get("action", "").upper(), "reason": plan.get("reply"), "plan": plan}
+    out = execute_plan(plan)
+    return {"status": "EXECUTED", "message": f"{plan.get('reply')} -> {out}"}
+
+@app.post("/approve")
+def http_approve(req: CmdReq):
+    plan = ask_ai_brain(req.prompt)
+    out = execute_plan(plan)
+    return {"status": "EXECUTED", "message": out}
+@app.post("/v1/chat/completions")
+@app.post("/chat/completions")
+def openai_bridge(body: dict):
+    msgs = body.get("messages", [])
+    user_text = msgs[-1].get("content", "") if msgs else ""
+    plan = ask_ai_brain(user_text)
+    out = execute_plan(plan)
+    reply_text = f"{plan.get('reply', '')}\n[EXECUTION]: {out}"
+    return {
+        "id": "knull-live",
+        "object": "chat.completion",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}, "finish_reason": "stop"}]
+    }
+
